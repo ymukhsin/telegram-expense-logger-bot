@@ -21,8 +21,22 @@ function getConfig() {
     BOT_TOKEN: props.getProperty("BOT_TOKEN"),
     SPREADSHEET_ID: props.getProperty("SPREADSHEET_ID"),
     DRIVE_FOLDER_ID: props.getProperty("DRIVE_FOLDER_ID"),
-    WEB_APP_URL: props.getProperty("WEB_APP_URL")
+    WEB_APP_URL: props.getProperty("WEB_APP_URL"),
+    ADMIN_USER_IDS: props.getProperty("ADMIN_USER_IDS")
   };
+}
+
+/**
+ * Returns true when the Telegram user ID is listed in the ADMIN_USER_IDS
+ * script property (comma-separated list, whitespace ignored).
+ */
+function isAdminUser(userId, config) {
+  const raw = (config && config.ADMIN_USER_IDS) || "";
+  return String(raw)
+    .split(",")
+    .map((id) => id.trim())
+    .filter(Boolean)
+    .includes(String(userId));
 }
 
 function doPost(e) {
@@ -66,7 +80,6 @@ function handleMessage(message, config) {
   const firstName = escapeHtml((message.from && message.from.first_name) || "there");
 
   // 1. Personalized Welcome Onboarding (/start)
- // 1. Personalized Welcome Onboarding (/start)
   if (text === "/start") {
     const welcome =
       `👋 <b>Welcome to Pocket Ledger, ${firstName}!</b>\n\n` +
@@ -91,29 +104,40 @@ function handleMessage(message, config) {
       `• /summary or <code>/summary 2026-11</code> — Category totals\n` +
       `• /report or <code>/report 2026-11</code> — Itemized list (auto-PDF if &gt;15)\n` +
       `• <code>/report pdf</code> or <code>/report all</code> — Download PDF or full history`;
-    sendReply(chatId, helpText, config.BOT_TOKEN);
+
+    const adminHelp = isAdminUser(String(message.from.id), config)
+      ? `\n\n👑 <b>Admin</b>\n• /stats — Subscribers &amp; activity overview`
+      : "";
+
+    sendReply(chatId, helpText + adminHelp, config.BOT_TOKEN);
     return;
   }
 
-  // 3. Monthly summary command (/summary)
+  // 3. Admin-only bot statistics (/stats)
+  if (/^\/stats(@\w+)?(\s|$)/i.test(text)) {
+    handleStatsCommand(message, config);
+    return;
+  }
+
+  // 4. Monthly summary command (/summary)
   if (text.startsWith("/summary")) {
     handleSummaryCommand(message, config);
     return;
   }
 
-  // 4. Detailed itemized report command (/report)
+  // 5. Detailed itemized report command (/report)
   if (text.startsWith("/report")) {
     handleReportCommand(message, config);
     return;
   }
 
-  // 5. Receipt photo (with or without caption)
+  // 6. Receipt photo (with or without caption)
   if (message.photo && message.photo.length > 0) {
     handlePhotoExpense(message, config);
     return;
   }
 
-  // 6. Standard text expense
+  // 7. Standard text expense
   if (text) {
     handleTextExpense(message, config);
   }
@@ -295,6 +319,50 @@ function handleReportCommand(message, config) {
   sendReply(chatId, reply, config.BOT_TOKEN);
 }
 
+/**
+ * Admin-only usage snapshot.
+ * Usage: "/stats" (restricted to Telegram IDs in the ADMIN_USER_IDS script property)
+ */
+function handleStatsCommand(message, config) {
+  const chatId = message.chat.id;
+  const userId = String((message.from && message.from.id) || "");
+
+  if (!isAdminUser(userId, config)) {
+    sendReply(
+      chatId,
+      `⛔ <b>Access denied.</b>\n/stats is restricted to the bot admin.`,
+      config.BOT_TOKEN
+    );
+    return;
+  }
+
+  const tz = Session.getScriptTimeZone();
+  const stats = buildBotStats(config.SPREADSHEET_ID, tz);
+  const weeklyRate = stats.subscribers > 0
+    ? Math.round((stats.active7 / stats.subscribers) * 100)
+    : 0;
+  const stamp = Utilities.formatDate(new Date(), tz, "yyyy-MM-dd HH:mm");
+
+  const reply =
+    `📈 <b>Pocket Ledger — Admin Stats</b>\n` +
+    `🕒 <i>${stamp} · ${escapeHtml(tz)}</i>\n\n` +
+    `👥 <b>Subscribers:</b> ${stats.subscribers}\n` +
+    `🆕 <b>New (last 7d):</b> ${stats.newSubscribers7}\n` +
+    `😴 <b>Dormant (30d+):</b> ${stats.dormant30}\n\n` +
+    `🟢 <b>Active today:</b> ${stats.activeToday}\n` +
+    `🟢 <b>Active (7d):</b> ${stats.active7} (${weeklyRate}%)\n` +
+    `🟢 <b>Active (30d):</b> ${stats.active30}\n\n` +
+    `🧾 <b>Transactions (all-time):</b> ${stats.totalTransactions.toLocaleString("en-US")}\n` +
+    `💰 <b>Logged (all-time):</b> ${stats.totalAmount.toLocaleString("en-US")}\n` +
+    `📅 <b>This month (${stats.currentMonth}):</b> ` +
+    `${stats.monthTransactions.toLocaleString("en-US")} txn · ` +
+    `${stats.monthAmount.toLocaleString("en-US")}\n` +
+    `🧾 <b>Receipts archived:</b> ${stats.receiptCount.toLocaleString("en-US")}\n\n` +
+    `<i>Subscribers = users with at least one logged expense.</i>`;
+
+  sendReply(chatId, reply, config.BOT_TOKEN);
+}
+
 function handleCallbackQuery(callbackQuery, config) {
   const userId = String(callbackQuery.from.id);
   const chatId = callbackQuery.message.chat.id;
@@ -397,6 +465,103 @@ function buildUserMonthlySummary(spreadsheetId, userId, targetMonth, tz) {
   }
 
   return { total, count, byCategory };
+}
+
+/**
+ * Builds a lightweight usage snapshot from the Expenses sheet.
+ * "Subscribers" are unique users with at least one logged expense; activity is
+ * derived from their entry timestamps (today / last 7 days / last 30 days).
+ *
+ * @param {string} spreadsheetId
+ * @param {string} tz Script time zone used to bucket entries by day and month
+ * @param {Date} [now] Reference time; defaults to the current time (injectable for tests)
+ * @return {Object} Aggregated bot statistics
+ */
+function buildBotStats(spreadsheetId, tz, now) {
+  const reference = now instanceof Date ? now : new Date();
+  const referenceMs = reference.getTime();
+  const dayMs = 24 * 60 * 60 * 1000;
+  const todayKey = Utilities.formatDate(reference, tz, "yyyy-MM-dd");
+  const currentMonth = Utilities.formatDate(reference, tz, "yyyy-MM");
+
+  const sheet = SpreadsheetApp.openById(spreadsheetId).getSheetByName(SHEET_NAME);
+  const data = sheet.getDataRange().getValues();
+
+  const users = {};
+  const activeTodayUsers = {};
+  const active7Users = {};
+  const active30Users = {};
+
+  let totalTransactions = 0;
+  let totalAmount = 0;
+  let receiptCount = 0;
+  let monthTransactions = 0;
+  let monthAmount = 0;
+
+  for (let i = 1; i < data.length; i++) {
+    const userId = String(data[i][1] || "").trim();
+    if (!userId) continue;
+
+    if (!users[userId]) {
+      users[userId] = { firstMs: 0, lastMs: 0 };
+    }
+
+    const amount = Number(data[i][3]) || 0;
+    const receiptUrl = String(data[i][6] || "-");
+
+    totalTransactions += 1;
+    totalAmount += amount;
+    if (receiptUrl !== "-") receiptCount += 1;
+
+    const timestampMs = toTimestamp(data[i][2]);
+    if (!timestampMs) continue;
+
+    if (Utilities.formatDate(new Date(timestampMs), tz, "yyyy-MM") === currentMonth) {
+      monthTransactions += 1;
+      monthAmount += amount;
+    }
+
+    const user = users[userId];
+    if (!user.firstMs || timestampMs < user.firstMs) user.firstMs = timestampMs;
+    if (timestampMs > user.lastMs) user.lastMs = timestampMs;
+
+    if (Utilities.formatDate(new Date(timestampMs), tz, "yyyy-MM-dd") === todayKey) {
+      activeTodayUsers[userId] = true;
+    }
+    if (referenceMs - timestampMs <= 7 * dayMs) active7Users[userId] = true;
+    if (referenceMs - timestampMs <= 30 * dayMs) active30Users[userId] = true;
+  }
+
+  const subscribers = Object.keys(users).length;
+  let newSubscribers7 = 0;
+  Object.values(users).forEach((user) => {
+    if (user.firstMs && referenceMs - user.firstMs <= 7 * dayMs) newSubscribers7 += 1;
+  });
+  const active30 = Object.keys(active30Users).length;
+
+  return {
+    subscribers,
+    newSubscribers7,
+    activeToday: Object.keys(activeTodayUsers).length,
+    active7: Object.keys(active7Users).length,
+    active30,
+    dormant30: Math.max(0, subscribers - active30),
+    totalTransactions,
+    totalAmount,
+    monthTransactions,
+    monthAmount,
+    receiptCount,
+    currentMonth
+  };
+}
+
+function toTimestamp(value) {
+  if (value instanceof Date) return value.getTime();
+  const text = String(value || "").trim();
+  if (!text) return 0;
+  const parsed = new Date(text.replace(" ", "T"));
+  const ms = parsed.getTime();
+  return isNaN(ms) ? 0 : ms;
 }
 
 function getUserExpenseItems(spreadsheetId, userId, targetMonth, tz) {
