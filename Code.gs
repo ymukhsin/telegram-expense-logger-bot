@@ -106,7 +106,7 @@ function handleMessage(message, config) {
       `• <code>/report pdf</code> or <code>/report all</code> — Download PDF or full history`;
 
     const adminHelp = isAdminUser(String(message.from.id), config)
-      ? `\n\n👑 <b>Admin</b>\n• /stats — Subscribers &amp; activity overview`
+      ? `\n\n🔒 <b>Admin</b>\n• /stats — Subscribers &amp; activity overview`
       : "";
 
     sendReply(chatId, helpText + adminHelp, config.BOT_TOKEN);
@@ -330,7 +330,7 @@ function handleStatsCommand(message, config) {
   if (!isAdminUser(userId, config)) {
     sendReply(
       chatId,
-      `⛔ <b>Access denied.</b>\n/stats is restricted to the bot admin.`,
+      `🔒 <b>Access denied.</b>\n/stats is restricted to the bot admin.`,
       config.BOT_TOKEN
     );
     return;
@@ -344,17 +344,17 @@ function handleStatsCommand(message, config) {
   const stamp = Utilities.formatDate(new Date(), tz, "yyyy-MM-dd HH:mm");
 
   const reply =
-    `📈 <b>Pocket Ledger — Admin Stats</b>\n` +
-    `🕒 <i>${stamp} · ${escapeHtml(tz)}</i>\n\n` +
-    `👥 <b>Subscribers:</b> ${stats.subscribers}\n` +
-    `🆕 <b>New (last 7d):</b> ${stats.newSubscribers7}\n` +
-    `😴 <b>Dormant (30d+):</b> ${stats.dormant30}\n\n` +
-    `🟢 <b>Active today:</b> ${stats.activeToday}\n` +
-    `🟢 <b>Active (7d):</b> ${stats.active7} (${weeklyRate}%)\n` +
-    `🟢 <b>Active (30d):</b> ${stats.active30}\n\n` +
+    `📊 <b>Pocket Ledger — Admin Stats</b>\n` +
+    `<i>${stamp} · ${escapeHtml(tz)}</i>\n\n` +
+    `👋 <b>Subscribers:</b> ${stats.subscribers}\n` +
+    `<b>New (last 7d):</b> ${stats.newSubscribers7}\n` +
+    `<b>Dormant (30d+):</b> ${stats.dormant30}\n\n` +
+    `✅ <b>Active today:</b> ${stats.activeToday}\n` +
+    `✅ <b>Active (7d):</b> ${stats.active7} (${weeklyRate}%)\n` +
+    `✅ <b>Active (30d):</b> ${stats.active30}\n\n` +
     `🧾 <b>Transactions (all-time):</b> ${stats.totalTransactions.toLocaleString("en-US")}\n` +
     `💰 <b>Logged (all-time):</b> ${stats.totalAmount.toLocaleString("en-US")}\n` +
-    `📅 <b>This month (${stats.currentMonth}):</b> ` +
+    `📊 <b>This month (${stats.currentMonth}):</b> ` +
     `${stats.monthTransactions.toLocaleString("en-US")} txn · ` +
     `${stats.monthAmount.toLocaleString("en-US")}\n` +
     `🧾 <b>Receipts archived:</b> ${stats.receiptCount.toLocaleString("en-US")}\n\n` +
