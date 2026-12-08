@@ -23,17 +23,22 @@ function getConfig() {
     DRIVE_FOLDER_ID: props.getProperty("DRIVE_FOLDER_ID"),
     WEB_APP_URL: props.getProperty("WEB_APP_URL"),
     ADMIN_ID: (props.getProperty("ADMIN_ID") || "").trim(),
+    ADMIN_USER_IDS: (props.getProperty("ADMIN_USER_IDS") || "").trim(),
     GEMINI_API_KEY: props.getProperty("GEMINI_API_KEY")
   };
 }
 
 /**
- * Returns true when the Telegram user ID is listed in the ADMIN_USER_IDS
- * script property (comma-separated list, whitespace ignored).
+ * Returns true when the Telegram user ID matches ADMIN_ID or is listed in
+ * ADMIN_USER_IDS (comma-separated list, whitespace ignored).
  */
 function isAdminUser(userId, config) {
-  const raw = (config && config.ADMIN_USER_IDS) || "";
-  return String(raw)
+  const combined = [
+    (config && config.ADMIN_ID) || "",
+    (config && config.ADMIN_USER_IDS) || ""
+  ].join(",");
+
+  return combined
     .split(",")
     .map((id) => id.trim())
     .filter(Boolean)
@@ -105,14 +110,9 @@ function handleMessage(message, config) {
       `• /summary or <code>/summary 2026-11</code> — Category totals\n` +
       `• /report or <code>/report 2026-11</code> — Itemized list (auto-PDF if &gt;15)\n` +
       `• <code>/report pdf</code> or <code>/report all</code> — Download PDF or full history`;
-    // Stealth Admin Broadcast (/broadcast)
-  if (text === "/broadcast" || text.startsWith("/broadcast ")) {
-    handleBroadcastCommand(message, config);
-    return;
-  }
 
     const adminHelp = isAdminUser(String(message.from.id), config)
-      ? `\n\n👑 <b>Admin</b>\n• /stats — Subscribers &amp; activity overview`
+      ? `\n\n👑 <b>Admin</b>\n• /stats — Subscribers &amp; activity overview\n• /broadcast — Send announcement to all users`
       : "";
 
     sendReply(chatId, helpText + adminHelp, config.BOT_TOKEN);
@@ -125,25 +125,31 @@ function handleMessage(message, config) {
     return;
   }
 
-  // 4. Monthly summary command (/summary)
+  // 4. Stealth Admin Broadcast (/broadcast)
+  if (/^\/broadcast(@\w+)?(\s|$)/i.test(text)) {
+    handleBroadcastCommand(message, config);
+    return;
+  }
+
+  // 5. Monthly summary command (/summary)
   if (text.startsWith("/summary")) {
     handleSummaryCommand(message, config);
     return;
   }
 
-  // 5. Detailed itemized report command (/report)
+  // 6. Detailed itemized report command (/report)
   if (text.startsWith("/report")) {
     handleReportCommand(message, config);
     return;
   }
 
-  // 6. Receipt photo (with or without caption)
+  // 7. Receipt photo (with or without caption)
   if (message.photo && message.photo.length > 0) {
     handlePhotoExpense(message, config);
     return;
   }
 
-  // 7. Standard text expense
+  // 8. Standard text expense
   if (text) {
     handleTextExpense(message, config);
   }
@@ -295,7 +301,81 @@ function handleReportCommand(message, config) {
     return;
   }
 
-  /**
+  // Send PDF if items exceed threshold OR user explicitly typed "/report pdf"
+  if (forcePdf || report.items.length > REPORT_CHAT_LIMIT) {
+    const fileSlug = isAllTime ? "All_Time" : targetMonth;
+    const pdfBlob = buildReportPdfBlob(report, periodLabel, firstName, `PocketLedger_${fileSlug}.pdf`);
+    const caption =
+      `📄 <b>Expense Statement (${periodLabel})</b>\n` +
+      `💰 <b>Total:</b> ${report.total.toLocaleString("en-US")} (${report.items.length} items)`;
+
+    sendDocument(chatId, pdfBlob, caption, config.BOT_TOKEN);
+    return;
+  }
+
+  // Otherwise send a fast, clean itemized list directly in chat
+  const lines = report.items.map((item, idx) => {
+    const receiptTag = item.receiptUrl !== "-" ? ` · <a href="${item.receiptUrl}">🧾 Receipt</a>` : "";
+    return (
+      `${idx + 1}. <b>${item.amount.toLocaleString("en-US")}</b> — ${escapeHtml(item.description)}\n` +
+      `    <i>${item.shortDate} · ${escapeHtml(item.category)}</i>${receiptTag}`
+    );
+  });
+
+  const reply =
+    `📋 <b>Detailed Report (${periodLabel})</b>\n` +
+    `💰 <b>Total:</b> ${report.total.toLocaleString("en-US")} (${report.items.length} items)\n\n` +
+    lines.join("\n\n") +
+    `\n\n💡 <i>Tip: Send <code>/report pdf</code> for a downloadable PDF copy.</i>`;
+
+  sendReply(chatId, reply, config.BOT_TOKEN);
+}
+
+/**
+ * Admin-only usage snapshot.
+ * Usage: "/stats" (restricted to Telegram IDs in ADMIN_ID or ADMIN_USER_IDS)
+ */
+function handleStatsCommand(message, config) {
+  const chatId = message.chat.id;
+  const userId = String((message.from && message.from.id) || "");
+
+  if (!isAdminUser(userId, config)) {
+    sendReply(
+      chatId,
+      `⛔ <b>Access denied.</b>\n/stats is restricted to the bot admin.`,
+      config.BOT_TOKEN
+    );
+    return;
+  }
+
+  const tz = Session.getScriptTimeZone();
+  const stats = buildBotStats(config.SPREADSHEET_ID, tz);
+  const weeklyRate = stats.subscribers > 0
+    ? Math.round((stats.active7 / stats.subscribers) * 100)
+    : 0;
+  const stamp = Utilities.formatDate(new Date(), tz, "yyyy-MM-dd HH:mm");
+
+  const reply =
+    `📈 <b>Pocket Ledger — Admin Stats</b>\n` +
+    `🕒 <i>${stamp} · ${escapeHtml(tz)}</i>\n\n` +
+    `👥 <b>Subscribers:</b> ${stats.subscribers}\n` +
+    `🆕 <b>New (last 7d):</b> ${stats.newSubscribers7}\n` +
+    `😴 <b>Dormant (30d+):</b> ${stats.dormant30}\n\n` +
+    `🟢 <b>Active today:</b> ${stats.activeToday}\n` +
+    `🟢 <b>Active (7d):</b> ${stats.active7} (${weeklyRate}%)\n` +
+    `🟢 <b>Active (30d):</b> ${stats.active30}\n\n` +
+    `🧾 <b>Transactions (all-time):</b> ${stats.totalTransactions.toLocaleString("en-US")}\n` +
+    `💰 <b>Logged (all-time):</b> ${stats.totalAmount.toLocaleString("en-US")}\n` +
+    `📅 <b>This month (${stats.currentMonth}):</b> ` +
+    `${stats.monthTransactions.toLocaleString("en-US")} txn · ` +
+    `${stats.monthAmount.toLocaleString("en-US")}\n` +
+    `🧾 <b>Receipts archived:</b> ${stats.receiptCount.toLocaleString("en-US")}\n\n` +
+    `<i>Subscribers = users with at least one logged expense.</i>`;
+
+  sendReply(chatId, reply, config.BOT_TOKEN);
+}
+
+/**
  * Stealth Admin Broadcast: sends an announcement to all unique User IDs
  * in the Expenses sheet. Supports replying to any message/photo OR "/broadcast <text>".
  */
@@ -303,8 +383,8 @@ function handleBroadcastCommand(message, config) {
   const chatId = message.chat.id;
   const senderId = String((message.from && message.from.id) || "");
 
-  // Bootstrap helper: reveals your Telegram ID if ADMIN_ID isn't set yet
-  if (!config.ADMIN_ID) {
+  // Bootstrap helper: reveals your Telegram ID if neither admin property is set yet
+  if (!config.ADMIN_ID && !config.ADMIN_USER_IDS) {
     sendReply(
       chatId,
       `🔑 <b>Your Telegram ID:</b> <code>${senderId}</code>\n` +
@@ -315,7 +395,7 @@ function handleBroadcastCommand(message, config) {
   }
 
   // Silently ignore non-admin users
-  if (senderId !== config.ADMIN_ID) {
+  if (!isAdminUser(senderId, config)) {
     return;
   }
 
@@ -412,80 +492,6 @@ function handleBroadcastCommand(message, config) {
   } else {
     sendReply(chatId, summary, config.BOT_TOKEN);
   }
-}
-
-  // Send PDF if items exceed threshold OR user explicitly typed "/report pdf"
-  if (forcePdf || report.items.length > REPORT_CHAT_LIMIT) {
-    const fileSlug = isAllTime ? "All_Time" : targetMonth;
-    const pdfBlob = buildReportPdfBlob(report, periodLabel, firstName, `PocketLedger_${fileSlug}.pdf`);
-    const caption =
-      `📄 <b>Expense Statement (${periodLabel})</b>\n` +
-      `💰 <b>Total:</b> ${report.total.toLocaleString("en-US")} (${report.items.length} items)`;
-
-    sendDocument(chatId, pdfBlob, caption, config.BOT_TOKEN);
-    return;
-  }
-
-  // Otherwise send a fast, clean itemized list directly in chat
-  const lines = report.items.map((item, idx) => {
-    const receiptTag = item.receiptUrl !== "-" ? ` · <a href="${item.receiptUrl}">🧾 Receipt</a>` : "";
-    return (
-      `${idx + 1}. <b>${item.amount.toLocaleString("en-US")}</b> — ${escapeHtml(item.description)}\n` +
-      `    <i>${item.shortDate} · ${escapeHtml(item.category)}</i>${receiptTag}`
-    );
-  });
-
-  const reply =
-    `📋 <b>Detailed Report (${periodLabel})</b>\n` +
-    `💰 <b>Total:</b> ${report.total.toLocaleString("en-US")} (${report.items.length} items)\n\n` +
-    lines.join("\n\n") +
-    `\n\n💡 <i>Tip: Send <code>/report pdf</code> for a downloadable PDF copy.</i>`;
-
-  sendReply(chatId, reply, config.BOT_TOKEN);
-}
-
-/**
- * Admin-only usage snapshot.
- * Usage: "/stats" (restricted to Telegram IDs in the ADMIN_USER_IDS script property)
- */
-function handleStatsCommand(message, config) {
-  const chatId = message.chat.id;
-  const userId = String((message.from && message.from.id) || "");
-
-  if (!isAdminUser(userId, config)) {
-    sendReply(
-      chatId,
-      `⛔ <b>Access denied.</b>\n/stats is restricted to the bot admin.`,
-      config.BOT_TOKEN
-    );
-    return;
-  }
-
-  const tz = Session.getScriptTimeZone();
-  const stats = buildBotStats(config.SPREADSHEET_ID, tz);
-  const weeklyRate = stats.subscribers > 0
-    ? Math.round((stats.active7 / stats.subscribers) * 100)
-    : 0;
-  const stamp = Utilities.formatDate(new Date(), tz, "yyyy-MM-dd HH:mm");
-
-  const reply =
-    `📈 <b>Pocket Ledger — Admin Stats</b>\n` +
-    `🕒 <i>${stamp} · ${escapeHtml(tz)}</i>\n\n` +
-    `👥 <b>Subscribers:</b> ${stats.subscribers}\n` +
-    `🆕 <b>New (last 7d):</b> ${stats.newSubscribers7}\n` +
-    `😴 <b>Dormant (30d+):</b> ${stats.dormant30}\n\n` +
-    `🟢 <b>Active today:</b> ${stats.activeToday}\n` +
-    `🟢 <b>Active (7d):</b> ${stats.active7} (${weeklyRate}%)\n` +
-    `🟢 <b>Active (30d):</b> ${stats.active30}\n\n` +
-    `🧾 <b>Transactions (all-time):</b> ${stats.totalTransactions.toLocaleString("en-US")}\n` +
-    `💰 <b>Logged (all-time):</b> ${stats.totalAmount.toLocaleString("en-US")}\n` +
-    `📅 <b>This month (${stats.currentMonth}):</b> ` +
-    `${stats.monthTransactions.toLocaleString("en-US")} txn · ` +
-    `${stats.monthAmount.toLocaleString("en-US")}\n` +
-    `🧾 <b>Receipts archived:</b> ${stats.receiptCount.toLocaleString("en-US")}\n\n` +
-    `<i>Subscribers = users with at least one logged expense.</i>`;
-
-  sendReply(chatId, reply, config.BOT_TOKEN);
 }
 
 function handleCallbackQuery(callbackQuery, config) {
