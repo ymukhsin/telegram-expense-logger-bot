@@ -22,7 +22,8 @@ function getConfig() {
     SPREADSHEET_ID: props.getProperty("SPREADSHEET_ID"),
     DRIVE_FOLDER_ID: props.getProperty("DRIVE_FOLDER_ID"),
     WEB_APP_URL: props.getProperty("WEB_APP_URL"),
-    ADMIN_USER_IDS: props.getProperty("ADMIN_USER_IDS")
+    ADMIN_ID: (props.getProperty("ADMIN_ID") || "").trim(),
+    GEMINI_API_KEY: props.getProperty("GEMINI_API_KEY")
   };
 }
 
@@ -104,9 +105,14 @@ function handleMessage(message, config) {
       `• /summary or <code>/summary 2026-11</code> — Category totals\n` +
       `• /report or <code>/report 2026-11</code> — Itemized list (auto-PDF if &gt;15)\n` +
       `• <code>/report pdf</code> or <code>/report all</code> — Download PDF or full history`;
+    // Stealth Admin Broadcast (/broadcast)
+  if (text === "/broadcast" || text.startsWith("/broadcast ")) {
+    handleBroadcastCommand(message, config);
+    return;
+  }
 
     const adminHelp = isAdminUser(String(message.from.id), config)
-      ? `\n\n🔒 <b>Admin</b>\n• /stats — Subscribers &amp; activity overview`
+      ? `\n\n👑 <b>Admin</b>\n• /stats — Subscribers &amp; activity overview`
       : "";
 
     sendReply(chatId, helpText + adminHelp, config.BOT_TOKEN);
@@ -289,6 +295,125 @@ function handleReportCommand(message, config) {
     return;
   }
 
+  /**
+ * Stealth Admin Broadcast: sends an announcement to all unique User IDs
+ * in the Expenses sheet. Supports replying to any message/photo OR "/broadcast <text>".
+ */
+function handleBroadcastCommand(message, config) {
+  const chatId = message.chat.id;
+  const senderId = String((message.from && message.from.id) || "");
+
+  // Bootstrap helper: reveals your Telegram ID if ADMIN_ID isn't set yet
+  if (!config.ADMIN_ID) {
+    sendReply(
+      chatId,
+      `🔑 <b>Your Telegram ID:</b> <code>${senderId}</code>\n` +
+      `Add it to Apps Script → <b>Project Settings → Script Properties</b> as <code>ADMIN_ID</code>.`,
+      config.BOT_TOKEN
+    );
+    return;
+  }
+
+  // Silently ignore non-admin users
+  if (senderId !== config.ADMIN_ID) {
+    return;
+  }
+
+  const replied = message.reply_to_message;
+  const rawText = (message.text || "").replace(/^\/broadcast(@\w+)?/i, "").trim();
+
+  if (!replied && !rawText) {
+    sendReply(
+      chatId,
+      `📢 <b>Admin Broadcast Guide</b>\n\n` +
+      `• <b>Reply</b> to any message or photo in this chat with <code>/broadcast</code>, or\n` +
+      `• Send <code>/broadcast Your announcement text...</code>`,
+      config.BOT_TOKEN
+    );
+    return;
+  }
+
+  const sheet = SpreadsheetApp.openById(config.SPREADSHEET_ID).getSheetByName(SHEET_NAME);
+  const data = sheet.getDataRange().getValues();
+
+  const uniqueUsers = new Set();
+  for (let i = 1; i < data.length; i++) {
+    const uid = String(data[i][1] || "").trim();
+    if (/^\d+$/.test(uid)) {
+      uniqueUsers.add(uid);
+    }
+  }
+
+  if (uniqueUsers.size === 0) {
+    sendReply(chatId, "⚠️ No users found in the Expenses sheet.", config.BOT_TOKEN);
+    return;
+  }
+
+  const statusRes = JSON.parse(
+    UrlFetchApp.fetch(`https://api.telegram.org/bot${config.BOT_TOKEN}/sendMessage`, {
+      method: "post",
+      contentType: "application/json",
+      payload: JSON.stringify({
+        chat_id: chatId,
+        text: `📢 Broadcasting to <b>${uniqueUsers.size}</b> users...`,
+        parse_mode: "HTML"
+      })
+    }).getContentText()
+  );
+  const statusMsgId = statusRes?.result?.message_id;
+
+  let sent = 0;
+  let failed = 0;
+
+  uniqueUsers.forEach((targetChatId) => {
+    let res;
+    if (replied) {
+      res = UrlFetchApp.fetch(`https://api.telegram.org/bot${config.BOT_TOKEN}/copyMessage`, {
+        method: "post",
+        contentType: "application/json",
+        muteHttpExceptions: true,
+        payload: JSON.stringify({
+          chat_id: targetChatId,
+          from_chat_id: chatId,
+          message_id: replied.message_id
+        })
+      });
+    } else {
+      res = UrlFetchApp.fetch(`https://api.telegram.org/bot${config.BOT_TOKEN}/sendMessage`, {
+        method: "post",
+        contentType: "application/json",
+        muteHttpExceptions: true,
+        payload: JSON.stringify({
+          chat_id: targetChatId,
+          text: rawText,
+          parse_mode: "HTML",
+          disable_web_page_preview: true
+        })
+      });
+    }
+
+    if (res.getResponseCode() === 200) {
+      sent++;
+    } else {
+      failed++;
+      console.warn(`Broadcast skipped ${targetChatId}: ${res.getContentText()}`);
+    }
+
+    Utilities.sleep(100);
+  });
+
+  const summary =
+    `✅ <b>Broadcast Complete!</b>\n\n` +
+    `📨 <b>Delivered:</b> ${sent}\n` +
+    `⚠️ <b>Failed / Blocked:</b> ${failed}`;
+
+  if (statusMsgId) {
+    editMessageText(chatId, statusMsgId, summary, config.BOT_TOKEN);
+  } else {
+    sendReply(chatId, summary, config.BOT_TOKEN);
+  }
+}
+
   // Send PDF if items exceed threshold OR user explicitly typed "/report pdf"
   if (forcePdf || report.items.length > REPORT_CHAT_LIMIT) {
     const fileSlug = isAllTime ? "All_Time" : targetMonth;
@@ -330,7 +455,7 @@ function handleStatsCommand(message, config) {
   if (!isAdminUser(userId, config)) {
     sendReply(
       chatId,
-      `🔒 <b>Access denied.</b>\n/stats is restricted to the bot admin.`,
+      `⛔ <b>Access denied.</b>\n/stats is restricted to the bot admin.`,
       config.BOT_TOKEN
     );
     return;
@@ -344,17 +469,17 @@ function handleStatsCommand(message, config) {
   const stamp = Utilities.formatDate(new Date(), tz, "yyyy-MM-dd HH:mm");
 
   const reply =
-    `📊 <b>Pocket Ledger — Admin Stats</b>\n` +
-    `<i>${stamp} · ${escapeHtml(tz)}</i>\n\n` +
-    `👋 <b>Subscribers:</b> ${stats.subscribers}\n` +
-    `<b>New (last 7d):</b> ${stats.newSubscribers7}\n` +
-    `<b>Dormant (30d+):</b> ${stats.dormant30}\n\n` +
-    `✅ <b>Active today:</b> ${stats.activeToday}\n` +
-    `✅ <b>Active (7d):</b> ${stats.active7} (${weeklyRate}%)\n` +
-    `✅ <b>Active (30d):</b> ${stats.active30}\n\n` +
+    `📈 <b>Pocket Ledger — Admin Stats</b>\n` +
+    `🕒 <i>${stamp} · ${escapeHtml(tz)}</i>\n\n` +
+    `👥 <b>Subscribers:</b> ${stats.subscribers}\n` +
+    `🆕 <b>New (last 7d):</b> ${stats.newSubscribers7}\n` +
+    `😴 <b>Dormant (30d+):</b> ${stats.dormant30}\n\n` +
+    `🟢 <b>Active today:</b> ${stats.activeToday}\n` +
+    `🟢 <b>Active (7d):</b> ${stats.active7} (${weeklyRate}%)\n` +
+    `🟢 <b>Active (30d):</b> ${stats.active30}\n\n` +
     `🧾 <b>Transactions (all-time):</b> ${stats.totalTransactions.toLocaleString("en-US")}\n` +
     `💰 <b>Logged (all-time):</b> ${stats.totalAmount.toLocaleString("en-US")}\n` +
-    `📊 <b>This month (${stats.currentMonth}):</b> ` +
+    `📅 <b>This month (${stats.currentMonth}):</b> ` +
     `${stats.monthTransactions.toLocaleString("en-US")} txn · ` +
     `${stats.monthAmount.toLocaleString("en-US")}\n` +
     `🧾 <b>Receipts archived:</b> ${stats.receiptCount.toLocaleString("en-US")}\n\n` +
