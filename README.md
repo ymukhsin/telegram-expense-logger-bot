@@ -16,6 +16,7 @@ Designed with a **multi-tenant headless architecture**, Google Sheets remains st
 - **Isolated Monthly Analytics (`/summary`):** Aggregates monthly spending totals, transaction counts, and percentage breakdowns by category strictly filtered by the sender's Telegram `User ID`.
 - **Adaptive Itemized Reports (`/report`):** Returns an itemized list in chat and automatically switches to an itemized **PDF statement** once a period exceeds 15 entries — or on demand with `/report pdf`.
 - **Admin-Only Bot Stats (`/stats`):** A single-pass usage snapshot for the bot admin — subscribers, new users, active users today / 7d / 30d, dormant users, transaction volume, and receipts archived — computed directly from the existing ledger.
+- **Stealth Admin Broadcast (`/broadcast`):** Announces news to every known user in one pass — either as `/broadcast <text>` or by replying to any message or photo. Non-admins are silently ignored, delivery progress is reported live, and blocked chats are counted instead of aborting the run.
 - **Webhook Idempotency Guard:** Uses Apps Script `CacheService` to deduplicate Telegram `update_id` retries and prevent duplicate ledger entries.
 
 ---
@@ -31,6 +32,7 @@ Designed with a **multi-tenant headless architecture**, Google Sheets remains st
 | `/report pdf` | Force the itemized PDF statement |
 | `/report all` | Full history as a PDF statement |
 | `/stats` | Admin-only subscriber & activity snapshot |
+| `/broadcast` | Admin-only announcement to every user — text or reply-copy |
 
 Any plain text starting with a number is logged as an expense; any photo is archived as a receipt (caption optional, and it is parsed as a note/amount when present).
 
@@ -70,7 +72,7 @@ Telegram retries webhooks and GAS answers redirects slowly, so `worker.js` sits 
 
 ```text
 .
-├── Code.gs      # Telegram router, Sheets CRUD, Drive archiving, /summary + /report & PDF builder, admin /stats
+├── Code.gs      # Telegram router, Sheets CRUD, Drive archiving, /summary, /report + PDF, admin /stats & /broadcast
 ├── gemini.gs    # Gemini Flash structured-output extraction (v1.1 scaffold, not wired into the router yet)
 ├── worker.js    # Cloudflare Worker edge relay (bypasses GAS 302 webhook timeouts)
 ├── .gitignore   # Keeps local Apps Script config / credentials out of the repo
@@ -79,15 +81,41 @@ Telegram retries webhooks and GAS answers redirects slowly, so `worker.js` sits 
 
 ---
 
-## 🔐 Admin Stats (`/stats`)
+## 🚀 Self-Hosting Quick Start
 
-`/stats` is a read-only command restricted to the Telegram user IDs listed in the `ADMIN_USER_IDS` script property (comma-separated). Everyone else receives an access-denied reply.
+1. **Create the backend:** add an `Expenses` tab to a Google Sheet with the header row `Entry ID | User ID | Timestamp | Amount | Category | Description | Receipt URL`, and a Drive folder for receipts.
+2. **Set script properties** in Apps Script → **Project Settings** → **Script properties**:
+
+   | Property | Purpose |
+   | --- | --- |
+   | `BOT_TOKEN` | Telegram token from BotFather |
+   | `SPREADSHEET_ID` | ID from the Sheet URL |
+   | `DRIVE_FOLDER_ID` | ID from the receipts folder URL |
+   | `WEB_APP_URL` | Endpoint Telegram should POST to (the Worker URL when relaying) |
+   | `ADMIN_ID` / `ADMIN_USER_IDS` | Optional admin allow-list |
+   | `GEMINI_API_KEY` | Optional, for the v1.1 extraction module |
+
+3. **Deploy the Web App:** *Deploy → New deployment → Web app*, execute as yourself, access “Anyone”, and copy the `/exec` URL.
+4. **Add the relay (recommended):** deploy `worker.js` as a Cloudflare Worker with `GAS_WEB_APP_URL` set to that `/exec` URL, then point `WEB_APP_URL` at the Worker.
+5. **Wire Telegram:** run `registerWebhook()` once from the Apps Script editor — it calls `setWebhook` with `WEB_APP_URL`.
+
+---
+
+## 🔐 Admin Tools (`/stats` & `/broadcast`)
+
+Both commands are restricted to the Telegram user IDs in the `ADMIN_ID` and/or `ADMIN_USER_IDS` script properties. The two properties are merged into one allow-list (comma-separated, whitespace-tolerant), so you can keep a single ID in `ADMIN_ID` and a longer list in `ADMIN_USER_IDS`.
 
 **Configure it once:**
 
 1. Open the Apps Script project → **Project Settings** → **Script properties**.
-2. Add `ADMIN_USER_IDS` with your numeric Telegram user ID(s), e.g. `123456789` or `123456789,987654321`.
-3. Save — the property is read on every request, so changing the admin list does not require another code deployment.
+2. Add `ADMIN_ID` with your numeric Telegram ID, and/or `ADMIN_USER_IDS` with a comma-separated list, e.g. `123456789` or `123456789,987654321`.
+3. Save — the properties are read on every request, so changing the admin list does not require another code deployment.
+
+> **Don't know your ID?** Send `/broadcast` while neither property is set — the bot replies with your Telegram ID and where to paste it.
+
+### `/stats` — usage snapshot
+
+`/stats` is read-only. Everyone who is not on the allow-list receives an access-denied reply.
 
 **What it reports** (intentionally simple, all derived from the existing `Expenses` sheet):
 
@@ -102,6 +130,15 @@ Telegram retries webhooks and GAS answers redirects slowly, so `worker.js` sits 
 | Receipts archived | Entries with a stored Drive receipt link |
 
 The report is built in one pass over the sheet, so it stays cheap as the ledger grows.
+
+### `/broadcast` — announcements to every user
+
+- **Text mode:** `/broadcast Service update: PDF export is now faster.`
+- **Reply mode:** reply to any message or photo with `/broadcast`. The bot uses Telegram's `copyMessage`, so the original content — media included — is forwarded as-is.
+- **Stealth by design:** non-admins are silently ignored, with no reply and no hint that the command exists.
+- **Live delivery report:** a status message is edited from “Broadcasting to N users…” to a delivered / failed summary.
+- **Pacing:** recipients are spaced with a short `Utilities.sleep`, and blocked or deleted chats are counted rather than aborting the run.
+- **Audience:** every unique numeric user ID already present in the `Expenses` sheet.
 
 ---
 
