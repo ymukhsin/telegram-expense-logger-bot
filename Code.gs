@@ -7,6 +7,9 @@
 
 const SHEET_NAME = "Expenses";
 const REPORT_CHAT_LIMIT = 15;
+// Receipts above this size are OCR'd from the second-largest Telegram size;
+// Drive still archives the full-resolution original.
+const OCR_MAX_INLINE_BYTES = 3 * 1024 * 1024;
 const CATEGORIES = [
   ["🍔 Food", "Food"],
   ["🚕 Transport", "Transport"],
@@ -24,7 +27,7 @@ function getConfig() {
     WEB_APP_URL: props.getProperty("WEB_APP_URL"),
     ADMIN_ID: (props.getProperty("ADMIN_ID") || "").trim(),
     ADMIN_USER_IDS: (props.getProperty("ADMIN_USER_IDS") || "").trim(),
-    GEMINI_API_KEY: props.getProperty("GEMINI_API_KEY")
+    GEMINI_API_KEY: (props.getProperty("GEMINI_API_KEY") || "").trim()
   };
 }
 
@@ -91,7 +94,9 @@ function handleMessage(message, config) {
       `👋 <b>Welcome to Pocket Ledger, ${firstName}!</b>\n\n` +
       `Log expenses in seconds and export itemized PDF reports anytime.\n\n` +
       `• <b>Log text:</b> <code>12000 lunch with team</code>\n` +
+      `• <b>Or just type it:</b> <code>paid 18,500 won for a taxi home</code> — AI parses it\n` +
       `• <b>Log receipt:</b> Send photo with <code>45000 groceries</code>\n` +
+      `• <b>No caption needed:</b> just send the receipt photo — AI reads the total\n` +
       `• <b>Totals:</b> /summary (or <code>/summary 2026-11</code>)\n` +
       `• <b>Itemized / PDF:</b> /report (or <code>/report pdf</code>)\n\n` +
       `🔒 <i>All data is stored privately under your Telegram ID.</i>`;
@@ -105,7 +110,8 @@ function handleMessage(message, config) {
       `📖 <b>Pocket Ledger — Commands &amp; Formats</b>\n\n` +
       `<b>Log Expenses</b>\n` +
       `• <code>4500 iced americano</code> — Text entry\n` +
-      `• <i>Photo</i> + <code>45000 groceries</code> — Archive receipt\n\n` +
+      `• <i>Photo</i> + <code>45000 groceries</code> — Archive receipt\n` +
+      `• Send a natural sentence (e.g., <code>paid 18,500 won for a taxi home</code>) or a receipt photo with no caption — AI fills in the amount and category\n\n` +
       `<b>View &amp; Export</b>\n` +
       `• /summary or <code>/summary 2026-11</code> — Category totals\n` +
       `• /report or <code>/report 2026-11</code> — Itemized list (auto-PDF if &gt;15)\n` +
@@ -155,15 +161,44 @@ function handleMessage(message, config) {
   }
 }
 
+/**
+ * Converts an amount to a Telegram-friendly string; values that arrive as
+ * strings (e.g. from AI extraction) are not guaranteed to have toLocaleString.
+ */
+function formatAmount(amount) {
+  return Number(amount).toLocaleString("en-US");
+}
+
 function handleTextExpense(message, config) {
   const chatId = message.chat.id;
   const userId = String(message.from.id);
-  const parsed = parseExpenseInput(message.text.trim());
+  const rawText = (message.text || "").trim();
+
+  // Never spend Gemini quota on empty input or unknown slash commands
+  if (!rawText || rawText.startsWith("/")) {
+    return;
+  }
+
+  // Fast path: "4500 iced americano" is logged instantly with zero AI calls
+  let parsed = parseExpenseInput(rawText);
+  let detectedCategory = "Uncategorized";
+  let usedAi = false;
+
+  // Natural-language fallback: "paid 18,500 won for a taxi home"
+  if (!parsed && config.GEMINI_API_KEY) {
+    const aiResult = extractExpenseWithGemini(rawText, null, config.GEMINI_API_KEY);
+    if (aiResult) {
+      parsed = { amount: aiResult.amount, description: aiResult.description };
+      detectedCategory = aiResult.category;
+      usedAi = true;
+    }
+  }
 
   if (!parsed) {
     sendReply(
       chatId,
-      "⚠️ Invalid format. Start with a number, e.g.:\n<code>12000 lunch with team</code>",
+      "⚠️ Invalid format. Start with a number, e.g.:\n<code>12000 lunch with team</code>\n" +
+      "or just describe the purchase, e.g.:\n<code>paid 18,500 won for a taxi home</code>",
       config.BOT_TOKEN
     );
     return;
@@ -174,17 +209,25 @@ function handleTextExpense(message, config) {
     entryId: entryId,
     userId: userId,
     amount: parsed.amount,
-    category: "Uncategorized",
+    category: detectedCategory,
     description: parsed.description,
     receiptUrl: "-"
   });
 
+  const aiCategoryLine = usedAi
+    ? `🤖 <b>Auto-Category:</b> ${escapeHtml(detectedCategory)}\n`
+    : "";
+  const footerPrompt = usedAi
+    ? "👇 <i>Tap below to change category:</i>"
+    : "👇 <b>Select a category:</b>";
+
   const reply =
     `✅ <b>Expense Logged!</b>\n` +
-    `💰 <b>Amount:</b> ${parsed.amount.toLocaleString("en-US")}\n` +
+    `💰 <b>Amount:</b> ${formatAmount(parsed.amount)}\n` +
     `📝 <b>Note:</b> ${escapeHtml(parsed.description)}\n` +
+    aiCategoryLine +
     `🆔 <code>${entryId}</code>\n\n` +
-    `👇 <b>Select a category:</b>`;
+    footerPrompt;
 
   sendReply(chatId, reply, config.BOT_TOKEN, buildCategoryKeyboard(entryId));
 }
@@ -193,34 +236,67 @@ function handlePhotoExpense(message, config) {
   const chatId = message.chat.id;
   const userId = String(message.from.id);
   const caption = (message.caption || "").trim();
-  const parsed = caption ? parseExpenseInput(caption) : null;
+
+  // Fast path: "4500 iced americano" as the caption needs no AI
+  let parsed = caption ? parseExpenseInput(caption) : null;
+  let detectedCategory = "Uncategorized";
+  let usedAi = false;
+
+  // Full-resolution photo is always archived to Drive, exactly as in v1.0
+  const largestPhoto = message.photo[message.photo.length - 1];
+  const fullImageBlob = downloadTelegramFile(largestPhoto.file_id, config.BOT_TOKEN);
+
+  // Zero-caption / note-only OCR: let Gemini read the receipt
+  if (!parsed && config.GEMINI_API_KEY) {
+    let ocrBlob = fullImageBlob;
+    try {
+      if (fullImageBlob.getBytes().length > OCR_MAX_INLINE_BYTES && message.photo.length >= 2) {
+        const smallerPhoto = message.photo[message.photo.length - 2];
+        ocrBlob = downloadTelegramFile(smallerPhoto.file_id, config.BOT_TOKEN);
+      }
+    } catch (err) {
+      console.warn("Receipt OCR image size check failed; using full image:", err);
+      ocrBlob = fullImageBlob;
+    }
+
+    const aiResult = extractExpenseWithGemini(caption || null, ocrBlob, config.GEMINI_API_KEY);
+    if (aiResult) {
+      parsed = { amount: aiResult.amount, description: aiResult.description };
+      detectedCategory = aiResult.category;
+      usedAi = true;
+    }
+  }
 
   const amount = parsed ? parsed.amount : 0;
-  const description = parsed
-    ? parsed.description
-    : caption || "Receipt photo";
+  const description = parsed ? parsed.description : caption || "Receipt photo";
 
-  const largestPhoto = message.photo[message.photo.length - 1];
-  const imageBlob = downloadTelegramFile(largestPhoto.file_id, config.BOT_TOKEN);
-  const receiptUrl = saveReceiptToDrive(imageBlob, config.DRIVE_FOLDER_ID, userId);
+  const receiptUrl = saveReceiptToDrive(fullImageBlob, config.DRIVE_FOLDER_ID, userId);
 
   const entryId = Utilities.getUuid().slice(0, 8).toUpperCase();
   appendExpenseRow(config.SPREADSHEET_ID, {
     entryId: entryId,
     userId: userId,
     amount: amount,
-    category: "Uncategorized",
+    category: detectedCategory,
     description: description,
     receiptUrl: receiptUrl
   });
 
+  const aiCategoryLine = usedAi
+    ? `🤖 <b>Receipt OCR Category:</b> ${escapeHtml(detectedCategory)}\n`
+    : "";
+  const footerPrompt = usedAi
+    ? "👇 <i>Tap below to change category:</i>"
+    : "👇 <b>Select a category:</b>";
+
   const reply =
     `🧾 <b>Receipt Archived!</b>\n` +
-    `💰 <b>Amount:</b> ${amount.toLocaleString("en-US")}\n` +
+    `💰 <b>Amount:</b> ${formatAmount(amount)}\n` +
     `📝 <b>Note:</b> ${escapeHtml(description)}\n` +
+    aiCategoryLine +
     `🔗 <a href="${receiptUrl}">View Receipt in Drive</a>\n` +
     `🆔 <code>${entryId}</code>\n\n` +
-    `👇 <b>Select a category:</b>`;
+    footerPrompt;
 
   sendReply(chatId, reply, config.BOT_TOKEN, buildCategoryKeyboard(entryId));
 }
@@ -495,12 +571,24 @@ function handleBroadcastCommand(message, config) {
 }
 
 function handleCallbackQuery(callbackQuery, config) {
+  // The original button message can be deleted or too old to edit
+  if (!callbackQuery || !callbackQuery.message) {
+    if (callbackQuery && callbackQuery.id) {
+      answerCallbackQuery(callbackQuery.id, "Message unavailable.", config.BOT_TOKEN);
+    }
+    return;
+  }
+
   const userId = String(callbackQuery.from.id);
   const chatId = callbackQuery.message.chat.id;
   const messageId = callbackQuery.message.message_id;
 
+  // Payload must be "cat:<entryId>:<category>" with a category from CATEGORIES,
+  // so tampered callback data can never write arbitrary text to Column E.
+  const validCategories = CATEGORIES.map(([, value]) => value);
+
   const parts = (callbackQuery.data || "").split(":");
-  if (parts.length !== 3 || parts[0] !== "cat") {
+  if (parts.length !== 3 || parts[0] !== "cat" || !validCategories.includes(parts[2])) {
     answerCallbackQuery(callbackQuery.id, "Invalid action.", config.BOT_TOKEN);
     return;
   }
@@ -516,15 +604,18 @@ function handleCallbackQuery(callbackQuery, config) {
       (ent) => ent.type === "text_link"
     );
 
-    const baseText = callbackQuery.message.text
-      .replace("👇 Select a category:", "")
+    // Drop any AI category line and the tap prompt so overriding an AI
+    // auto-category never leaves stale or duplicate lines.
+    const baseText = (callbackQuery.message.text || "")
+      .replace(/\n*🤖\s*(?:Auto-Category|Receipt OCR Category):[^\n]*/g, "")
+      .replace(/\n*👇\s*(?:Select a category:|Tap below to change category:)\s*$/g, "")
       .trim();
 
     let updatedText = escapeHtml(baseText);
     if (linkEntity && linkEntity.url) {
       updatedText = updatedText.replace(
         "🔗 View Receipt in Drive",
-        `🔗 <a href="${linkEntity.url}">View Receipt in Drive</a>`
+        `🔗 <a href="${escapeHtml(linkEntity.url)}">View Receipt in Drive</a>`
       );
     }
     updatedText += `\n🏷️ <b>Category:</b> ${escapeHtml(category)}`;
@@ -824,13 +915,30 @@ function getOrCreateUserFolder(rootFolderId, userId) {
 // ============================================================================
 
 function parseExpenseInput(rawText) {
-  const match = rawText.match(/^([\d,]+(?:\.\d{1,2})?)\s*(.*)$/);
+  // Currency multipliers that may attach to the digits ("18.5k", "2만원", "18,500원")
+  const ATTACHED_MULTIPLIER = /^[kKmM만천원₩$€£¥]/;
+  // Standalone currency words/codes that may follow the digits ("18,500 won taxi")
+  const CURRENCY_TOKEN = /^(?:won|krw|usd|eur|uzs|sum|so['’]?m|rmb|cny|jpy|yen|원|천|만|₩|\$|€|£|¥)$/i;
+
+  // <amount> <note>: the regex fast path; anything with currency shorthand is
+  // rejected here so Gemini can normalize it instead of storing e.g. "won taxi".
+  const match = String(rawText).trim().match(/^([\d,]+(?:\.\d{1,2})?)(\s+|$)(.*)$/);
   if (!match) return null;
 
-  const amount = parseFloat(match[1].replace(/,/g, ""));
+  const amountToken = match[1];
+  const rest = match[3] || "";
+
+  // "18.5k", "2만원", "5천원", "18,500원": multiplier glued to the digits
+  if (match[2] === "" && ATTACHED_MULTIPLIER.test(rest)) return null;
+
+  // "18,500 won taxi": the first word after the number is a currency word
+  const firstWord = (rest.split(/\s+/)[0] || "");
+  if (ATTACHED_MULTIPLIER.test(firstWord) || CURRENCY_TOKEN.test(firstWord)) return null;
+
+  const amount = parseFloat(amountToken.replace(/,/g, ""));
   if (isNaN(amount) || amount <= 0) return null;
 
-  const description = match[2].trim() || "General expense";
+  const description = rest.trim() || "General expense";
   return { amount, description };
 }
 

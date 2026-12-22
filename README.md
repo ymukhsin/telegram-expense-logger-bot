@@ -11,8 +11,10 @@ Designed with a **multi-tenant headless architecture**, Google Sheets remains st
 ## ✨ Key Features
 
 - **Natural Text Expense Logging:** Send messages like `12000 lunch with team` to automatically parse amounts, generate an 8-character UUID `Entry ID`, and log timestamped entries.
+- **AI Natural-Language Parsing (v1.1):** Plain `number + note` messages (and captions) take an instant regex fast path with zero AI calls. Anything else — e.g. `paid 18,500 won for a taxi home`, `18.5k coffee`, `2만원 점심` — is sent to **Gemini Flash** (structured JSON output), which normalizes currency shorthand, picks one of the five ledger categories, and pre-fills it (tap any button to override). Greetings and non-expenses are rejected without writing a row.
 - **One-Tap Inline Categorization:** Interactive Telegram inline keyboards (`🍔 Food`, `🚕 Transport`, `🧾 Bills`, `🛍️ Shopping`, `📦 Other`) update records via `callback_query` events with row-ownership verification.
 - **Receipt Photo Archiving:** Send receipt photos (with or without captions) to automatically download the highest-resolution image, archive it inside a user-isolated Google Drive folder, and store the shareable link.
+- **Zero-Caption Receipt OCR (v1.1):** Just send the receipt photo — no caption required. Gemini Flash reads the image and extracts the final amount paid (합계 / 결제금액 / 총액 / Total — never subtotals, discounts, cash tendered, change, or card numbers), a short merchant summary, and a suggested category. The full-resolution image is still archived to Drive; images larger than 3 MB are OCR'd from the next-smaller Telegram size to stay within Apps Script limits. Without `GEMINI_API_KEY`, photos keep the v1.0 behavior (archived with amount 0 and no category).
 - **Isolated Monthly Analytics (`/summary`):** Aggregates monthly spending totals, transaction counts, and percentage breakdowns by category strictly filtered by the sender's Telegram `User ID`.
 - **Adaptive Itemized Reports (`/report`):** Returns an itemized list in chat and automatically switches to an itemized **PDF statement** once a period exceeds 15 entries — or on demand with `/report pdf`.
 - **Admin-Only Bot Stats (`/stats`):** A single-pass usage snapshot for the bot admin — subscribers, new users, active users today / 7d / 30d, dormant users, transaction volume, and receipts archived — computed directly from the existing ledger.
@@ -35,6 +37,19 @@ Designed with a **multi-tenant headless architecture**, Google Sheets remains st
 | `/broadcast` | Admin-only announcement to every user — text or reply-copy |
 
 Any plain text starting with a number is logged as an expense; any photo is archived as a receipt (caption optional, and it is parsed as a note/amount when present).
+
+### AI parsing & OCR (v1.1)
+
+| You send | What happens |
+| --- | --- |
+| `4500 iced americano` / `18,500 taxi home` | Regex fast path — logged instantly, no AI call, category `Uncategorized` |
+| `paid 18,500 won for a taxi home` | Gemini Flash parses amount, description, and category (`🚖 Transport`) |
+| `18.5k coffee`, `2만원 점심`, `5천원 커피` | Gemini normalizes currency shorthand (won/krw/usd/eur/uzs, k/m, 만/천/원) |
+| Receipt photo with **no caption** | Gemini OCR extracts the total + merchant + category |
+| Receipt photo + `45000 groceries` | Regex fast path for the amount; no OCR |
+| `hello how are you` | Gemini marks it non-expense — the bot replies with the format hint and logs nothing |
+
+AI-suggested categories are written straight to the ledger (`Auto-Category:` / `Receipt OCR Category:` in the reply) and the inline keyboard stays available: tapping a category overrides the AI suggestion and refreshes the message. `extractExpenseWithGemini` tries the models in `GEMINI_MODELS` in order, falls through on 429 / 404 / 5xx, and stops immediately on auth errors (400/401/403). The API key is sent only in the `x-goog-api-key` header — never in the URL.
 
 ---
 
@@ -73,7 +88,7 @@ Telegram retries webhooks and GAS answers redirects slowly, so `worker.js` sits 
 ```text
 .
 ├── Code.gs      # Telegram router, Sheets CRUD, Drive archiving, /summary, /report + PDF, admin /stats & /broadcast
-├── gemini.gs    # Gemini Flash structured-output extraction (v1.1 scaffold, not wired into the router yet)
+├── gemini.gs    # Gemini Flash structured-output extraction (v1.1: natural-language parsing + receipt OCR)
 ├── worker.js    # Cloudflare Worker edge relay (bypasses GAS 302 webhook timeouts)
 ├── .gitignore   # Keeps local Apps Script config / credentials out of the repo
 └── README.md    # Architecture documentation and self-hosting guide
@@ -93,7 +108,11 @@ Telegram retries webhooks and GAS answers redirects slowly, so `worker.js` sits 
    | `DRIVE_FOLDER_ID` | ID from the receipts folder URL |
    | `WEB_APP_URL` | Endpoint Telegram should POST to (the Worker URL when relaying) |
    | `ADMIN_ID` / `ADMIN_USER_IDS` | Optional admin allow-list |
-   | `GEMINI_API_KEY` | Optional, for the v1.1 extraction module |
+   | `GEMINI_API_KEY` | Optional v1.1 AI key — natural-language parsing & zero-caption receipt OCR. Leave empty and the bot falls back to the regex-only flow. |
+
+   To enable AI: create a free API key at [Google AI Studio](https://aistudio.google.com/apikey) in a **separate Google AI Studio project** (keeps AI usage off your other projects' quotas), paste it into `GEMINI_API_KEY`, and save. The key never enters the repo — it lives only in Script Properties.
+
+   > ⚠️ Receipt images are sent to Gemini for OCR. Avoid sending photos of bank cards, ID documents, or other sensitive personal information.
 
 3. **Deploy the Web App:** *Deploy → New deployment → Web app*, execute as yourself, access “Anyone”, and copy the `/exec` URL.
 4. **Add the relay (recommended):** deploy `worker.js` as a Cloudflare Worker with `GAS_WEB_APP_URL` set to that `/exec` URL, then point `WEB_APP_URL` at the Worker.
@@ -147,6 +166,6 @@ The report is built in one pass over the sheet, so it stays cheap as the ledger 
 - [x] **v1.0:** Multi-user webhook architecture, Cloudflare edge relay, text expense parser, inline category keyboards, Drive receipt archiving, and `/summary` monthly reports.
 - [x] **v1.0.1:** Adaptive `/report` command — itemized chat list with automatic PDF statement export and `all`-time history mode.
 - [x] **v1.0.2:** Streamlined `/start` welcome and `/help` command guide.
-- [ ] **v1.1 (In Progress):** Wire `gemini.gs` into the router for Gemini Flash natural-language expense extraction and zero-caption receipt OCR. The module already defines the structured-output schema; it needs the router hook and a caption-less photo path.
+- [x] **v1.1:** Gemini Flash natural-language expense parsing and zero-caption receipt OCR — `gemini.gs` wired into `handleTextExpense` / `handlePhotoExpense` with a regex fast path, model fallback, server-side category validation, and stale AI-line cleanup on category override.
 - [x] **v1.2:** Admin-only `/stats` command with subscriber, activity, and volume metrics.
 - [ ] **v2.0 (Planned):** Interactive Telegram Mini App spending dashboard.
