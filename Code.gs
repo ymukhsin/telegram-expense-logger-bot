@@ -113,8 +113,9 @@ function handleMessage(message, config) {
   if (text === "/start") {
     const welcome =
       `👋 <b>Welcome to Pocket Ledger, ${firstName}!</b>\n\n` +
-      `• <b>Log text:</b> <code>12000 lunch with team</code>\n` +
-      `• <b>Log receipt:</b> Send a receipt photo (with or without caption)\n\n` +
+      `• <b>Log text:</b> <code>12000 lunch with team</code> (or natural sentences like <code>paid 18,500 won for a taxi home</code>)\n` +
+      `• <b>Log receipt:</b> Send a receipt photo (no caption needed — AI reads the total)\n` +
+      `• <b>Undo mistake:</b> Tap 🗑 Delete on any logged expense\n\n` +
       `Use the buttons below anytime for your summary, report, or PDF export.\n\n` +
       `🔒 <i>All data is stored privately under your Telegram ID.</i>`;
     sendReply(chatId, welcome, config.BOT_TOKEN, buildMainMenuKeyboard());
@@ -128,7 +129,8 @@ function handleMessage(message, config) {
       `<b>Log expenses</b>\n` +
       `• <code>4500 iced americano</code> — instant text entry\n` +
       `• Natural sentences (when AI is enabled), e.g. <code>paid 18,500 won for a taxi home</code>\n` +
-      `• Receipt photos — with a caption or without one (AI reads the total)\n\n` +
+      `• Receipt photos — with a caption or without one (AI reads the total)\n` +
+      `• Mistake? Tap <b>🗑 Delete</b> on the entry to remove it (and trash any receipt)\n\n` +
       `<b>View &amp; export</b>\n` +
       `Use the bottom buttons: <b>Summary · Report · Export PDF</b>\n` +
       `Custom months still work: <code>/summary 2026-11</code>, <code>/report 2026-11</code>, <code>/report all</code>`;
@@ -653,6 +655,60 @@ function handleCallbackQuery(callbackQuery, config) {
     return;
   }
 
+  // Delete step 1: "del:<entryId>:<state>" where state is "u" (uncategorized) or "c" (categorized)
+  if (data.startsWith("del:")) {
+    const delParts = data.split(":");
+    const delEntryId = delParts[1] || "";
+    const delState = delParts[2] || "";
+    if (delParts.length !== 3 || !/^[A-Z0-9-]+$/i.test(delEntryId) || (delState !== "u" && delState !== "c")) {
+      answerCallbackQuery(callbackQuery.id, "Invalid action.", config.BOT_TOKEN);
+      return;
+    }
+    answerCallbackQuery(callbackQuery.id, "Confirm deletion?", config.BOT_TOKEN);
+    editMessageReplyMarkup(chatId, messageId, config.BOT_TOKEN, buildDeleteConfirmKeyboard(delEntryId, delState));
+    return;
+  }
+
+  // Delete cancel: "delx:<entryId>:<state>"
+  if (data.startsWith("delx:")) {
+    const cancelParts = data.split(":");
+    const cancelEntryId = cancelParts[1] || "";
+    const cancelState = cancelParts[2] || "";
+    if (cancelParts.length !== 3 || !/^[A-Z0-9-]+$/i.test(cancelEntryId) || (cancelState !== "u" && cancelState !== "c")) {
+      answerCallbackQuery(callbackQuery.id, "Invalid action.", config.BOT_TOKEN);
+      return;
+    }
+    answerCallbackQuery(callbackQuery.id, "Kept.", config.BOT_TOKEN);
+    const restoreKb = cancelState === "c"
+      ? buildPostCategoryKeyboard(cancelEntryId)
+      : buildCategoryKeyboard(cancelEntryId);
+    editMessageReplyMarkup(chatId, messageId, config.BOT_TOKEN, restoreKb);
+    return;
+  }
+
+  // Delete confirmed: "delc:<entryId>"
+  if (data.startsWith("delc:")) {
+    const confirmParts = data.split(":");
+    const confirmEntryId = confirmParts[1] || "";
+    if (confirmParts.length !== 2 || !/^[A-Z0-9-]+$/i.test(confirmEntryId)) {
+      answerCallbackQuery(callbackQuery.id, "Invalid action.", config.BOT_TOKEN);
+      return;
+    }
+    const result = deleteExpenseRow(config.SPREADSHEET_ID, confirmEntryId, userId);
+    if (result) {
+      answerCallbackQuery(callbackQuery.id, "Deleted!", config.BOT_TOKEN);
+      const deletedHtml =
+        `🗑 <b>Expense Deleted</b>\n` +
+        `<s>${result.amount.toLocaleString("en-US")} — ${escapeHtml(result.description)}</s>\n` +
+        `<i>Removed from your ledger${result.receiptTrashed ? " (receipt moved to Drive Trash)" : ""}.</i>`;
+      editMessageText(chatId, messageId, deletedHtml, config.BOT_TOKEN, { inline_keyboard: [] });
+    } else {
+      answerCallbackQuery(callbackQuery.id, "⚠️ Entry already deleted or not found.", config.BOT_TOKEN);
+      editMessageReplyMarkup(chatId, messageId, config.BOT_TOKEN, { inline_keyboard: [] });
+    }
+    return;
+  }
+
   // Category selection/override: "cat:<entryId>:<category>" with a category
   // from CATEGORIES, so tampered callback data can never write arbitrary text to Column E.
   const validCategories = CATEGORIES.map(([, value]) => value);
@@ -689,7 +745,7 @@ function handleCallbackQuery(callbackQuery, config) {
     }
     updatedText += `\n🏷️ <b>Category:</b> ${escapeHtml(category)}`;
 
-    editMessageText(chatId, messageId, updatedText, config.BOT_TOKEN);
+    editMessageText(chatId, messageId, updatedText, config.BOT_TOKEN, buildPostCategoryKeyboard(entryId));
   } else {
     answerCallbackQuery(callbackQuery.id, "⚠️ Entry not found.", config.BOT_TOKEN);
   }
@@ -726,6 +782,57 @@ function updateRowCategory(spreadsheetId, entryId, userId, newCategory) {
     }
   }
   return false;
+}
+
+function extractDriveFileId(url) {
+  const text = String(url || "");
+  const pathMatch = text.match(/\/d\/([a-zA-Z0-9_-]+)/);
+  if (pathMatch) return pathMatch[1];
+  const queryMatch = text.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+  if (queryMatch) return queryMatch[1];
+  return null;
+}
+
+function deleteExpenseRow(spreadsheetId, entryId, userId) {
+  const lock = LockService.getScriptLock();
+  const hadLock = lock.hasLock();
+  if (!hadLock) {
+    lock.waitLock(10000);
+  }
+  try {
+    const sheet = SpreadsheetApp.openById(spreadsheetId).getSheetByName(SHEET_NAME);
+    const data = sheet.getDataRange().getValues();
+
+    for (let i = data.length - 1; i >= 1; i--) {
+      if (String(data[i][0]) === entryId && String(data[i][1]) === userId) {
+        const amount = Number(data[i][3]) || 0;
+        const description = String(data[i][5] || "-");
+        const receiptUrl = String(data[i][6] || "-");
+
+        sheet.deleteRow(i + 1);
+
+        let receiptTrashed = false;
+        if (receiptUrl !== "-") {
+          const fileId = extractDriveFileId(receiptUrl);
+          if (fileId) {
+            try {
+              DriveApp.getFileById(fileId).setTrashed(true);
+              receiptTrashed = true;
+            } catch (err) {
+              console.warn(`Could not trash receipt file ${fileId}:`, err);
+            }
+          }
+        }
+
+        return { deleted: true, amount, description, receiptUrl, receiptTrashed };
+      }
+    }
+    return null;
+  } finally {
+    if (!hadLock) {
+      lock.releaseLock();
+    }
+  }
 }
 
 function buildUserMonthlySummary(spreadsheetId, userId, targetMonth, tz) {
@@ -1087,7 +1194,25 @@ function buildCategoryKeyboard(entryId) {
   for (let i = 0; i < buttons.length; i += 3) {
     rows.push(buttons.slice(i, i + 3));
   }
+  rows.push([{ text: "🗑 Delete", callback_data: `del:${entryId}:u` }]);
   return { inline_keyboard: rows };
+}
+
+function buildPostCategoryKeyboard(entryId) {
+  return {
+    inline_keyboard: [[{ text: "🗑 Delete", callback_data: `del:${entryId}:c` }]]
+  };
+}
+
+function buildDeleteConfirmKeyboard(entryId, state) {
+  return {
+    inline_keyboard: [
+      [
+        { text: "✅ Yes, Delete", callback_data: `delc:${entryId}` },
+        { text: "↩️ Cancel", callback_data: `delx:${entryId}:${state}` }
+      ]
+    ]
+  };
 }
 
 function sendReply(chatId, htmlText, token, replyMarkup) {
@@ -1149,6 +1274,27 @@ function editMessageText(chatId, messageId, htmlText, token, replyMarkup) {
       return;
     }
     console.warn(`editMessageText failed (${code}): ${body}`);
+  }
+}
+
+function editMessageReplyMarkup(chatId, messageId, token, replyMarkup) {
+  const res = UrlFetchApp.fetch(`https://api.telegram.org/bot${token}/editMessageReplyMarkup`, {
+    method: "post",
+    contentType: "application/json",
+    muteHttpExceptions: true,
+    payload: JSON.stringify({
+      chat_id: chatId,
+      message_id: messageId,
+      reply_markup: replyMarkup
+    })
+  });
+  const code = res.getResponseCode();
+  if (code !== 200) {
+    const body = res.getContentText();
+    if (code === 400 && /message is not modified/i.test(body)) {
+      return;
+    }
+    console.warn(`editMessageReplyMarkup failed (${code}): ${body}`);
   }
 }
 
