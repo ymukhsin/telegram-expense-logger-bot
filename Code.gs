@@ -18,6 +18,11 @@ const CATEGORIES = [
   ["📦 Other", "Other"]
 ];
 
+const BTN_SUMMARY = "📊 Summary";
+const BTN_REPORT = "📋 Report";
+const BTN_PDF = "📄 Export PDF";
+const BTN_HELP = "❓ Help";
+
 function getConfig() {
   const props = PropertiesService.getScriptProperties();
   return {
@@ -86,42 +91,53 @@ function isDuplicateUpdate(updateId) {
 function handleMessage(message, config) {
   const chatId = message.chat.id;
   const text = (message.text || "").trim();
+  const firstNameRaw = (message.from && message.from.first_name) || "User";
   const firstName = escapeHtml((message.from && message.from.first_name) || "there");
+  const tz = Session.getScriptTimeZone();
+
+  // 0. Persistent bottom menu buttons (handled before commands/regex/Gemini)
+  if (text === BTN_SUMMARY) {
+    sendSummaryResponse(chatId, String(message.from.id), getCurrentMonth(tz), config, null);
+    return;
+  }
+  if (text === BTN_REPORT) {
+    sendReportResponse(chatId, String(message.from.id), firstNameRaw, getCurrentMonth(tz), false, config);
+    return;
+  }
+  if (text === BTN_PDF) {
+    sendReportResponse(chatId, String(message.from.id), firstNameRaw, getCurrentMonth(tz), true, config);
+    return;
+  }
 
   // 1. Personalized Welcome Onboarding (/start)
   if (text === "/start") {
     const welcome =
       `👋 <b>Welcome to Pocket Ledger, ${firstName}!</b>\n\n` +
-      `Log expenses in seconds and export itemized PDF reports anytime.\n\n` +
       `• <b>Log text:</b> <code>12000 lunch with team</code>\n` +
-      `• <b>Or just type it:</b> <code>paid 18,500 won for a taxi home</code> — AI parses it\n` +
-      `• <b>Log receipt:</b> Send photo with <code>45000 groceries</code>\n` +
-      `• <b>No caption needed:</b> just send the receipt photo — AI reads the total\n` +
-      `• <b>Totals:</b> /summary (or <code>/summary 2026-11</code>)\n` +
-      `• <b>Itemized / PDF:</b> /report (or <code>/report pdf</code>)\n\n` +
+      `• <b>Log receipt:</b> Send a receipt photo (with or without caption)\n\n` +
+      `Use the buttons below anytime for your summary, report, or PDF export.\n\n` +
       `🔒 <i>All data is stored privately under your Telegram ID.</i>`;
-    sendReply(chatId, welcome, config.BOT_TOKEN);
+    sendReply(chatId, welcome, config.BOT_TOKEN, buildMainMenuKeyboard());
     return;
   }
 
-  // 2. Quick Reference Guide (/help)
-  if (text === "/help") {
+  // 2. Quick Reference Guide (/help or Help button)
+  if (text === "/help" || text === BTN_HELP) {
     const helpText =
-      `📖 <b>Pocket Ledger — Commands &amp; Formats</b>\n\n` +
-      `<b>Log Expenses</b>\n` +
-      `• <code>4500 iced americano</code> — Text entry\n` +
-      `• <i>Photo</i> + <code>45000 groceries</code> — Archive receipt\n` +
-      `• Send a natural sentence (e.g., <code>paid 18,500 won for a taxi home</code>) or a receipt photo with no caption — AI fills in the amount and category\n\n` +
-      `<b>View &amp; Export</b>\n` +
-      `• /summary or <code>/summary 2026-11</code> — Category totals\n` +
-      `• /report or <code>/report 2026-11</code> — Itemized list (auto-PDF if &gt;15)\n` +
-      `• <code>/report pdf</code> or <code>/report all</code> — Download PDF or full history`;
+      `❓ <b>Pocket Ledger — Quick Guide</b>\n\n` +
+      `<b>Log expenses</b>\n` +
+      `• <code>4500 iced americano</code> — instant text entry\n` +
+      `• Natural sentences (when AI is enabled), e.g. <code>paid 18,500 won for a taxi home</code>\n` +
+      `• Receipt photos — with a caption or without one (AI reads the total)\n\n` +
+      `<b>View &amp; export</b>\n` +
+      `Use the bottom buttons: <b>Summary · Report · Export PDF</b>\n` +
+      `Custom months still work: <code>/summary 2026-11</code>, <code>/report 2026-11</code>, <code>/report all</code>`;
 
     const adminHelp = isAdminUser(String(message.from.id), config)
       ? `\n\n👑 <b>Admin</b>\n• /stats — Subscribers &amp; activity overview\n• /broadcast — Send announcement to all users`
       : "";
 
-    sendReply(chatId, helpText + adminHelp, config.BOT_TOKEN);
+    sendReply(chatId, helpText + adminHelp, config.BOT_TOKEN, buildMainMenuKeyboard());
     return;
   }
 
@@ -311,37 +327,46 @@ function handleSummaryCommand(message, config) {
   const tz = Session.getScriptTimeZone();
 
   const arg = (message.text || "").replace(/^\/summary(@\w+)?/i, "").trim();
-  const targetMonth = /^\d{4}-\d{2}$/.test(arg)
-    ? arg
-    : Utilities.formatDate(new Date(), tz, "yyyy-MM");
+  const targetMonth = /^\d{4}-\d{2}$/.test(arg) ? arg : getCurrentMonth(tz);
 
+  sendSummaryResponse(chatId, userId, targetMonth, config, null);
+}
+
+/**
+ * Renders a monthly summary with inline navigation buttons.
+ * When editMessageId is supplied, edits that message in place.
+ */
+function sendSummaryResponse(chatId, userId, targetMonth, config, editMessageId) {
+  const tz = Session.getScriptTimeZone();
+  const currentMonth = getCurrentMonth(tz);
   const summary = buildUserMonthlySummary(config.SPREADSHEET_ID, userId, targetMonth, tz);
+  const keyboard = buildSummaryKeyboard(targetMonth, currentMonth);
 
+  let reply;
   if (summary.count === 0) {
-    sendReply(
-      chatId,
-      `📊 <b>Monthly Summary (${targetMonth})</b>\n\nNo expenses recorded for this month yet.`,
-      config.BOT_TOKEN
-    );
-    return;
+    reply = `📊 <b>Monthly Summary (${targetMonth})</b>\n\nNo expenses recorded for this month yet.`;
+  } else {
+    // Sort categories from highest spend to lowest
+    const sortedCategories = Object.entries(summary.byCategory).sort((a, b) => b[1] - a[1]);
+
+    const breakdownLines = sortedCategories.map(([cat, amt]) => {
+      const pct = summary.total > 0 ? Math.round((amt / summary.total) * 100) : 0;
+      return `• <b>${escapeHtml(cat)}:</b> ${amt.toLocaleString("en-US")} (${pct}%)`;
+    });
+
+    reply =
+      `📊 <b>Monthly Summary (${targetMonth})</b>\n\n` +
+      `💰 <b>Total Spent:</b> ${summary.total.toLocaleString("en-US")}\n` +
+      `🧾 <b>Transactions:</b> ${summary.count}\n\n` +
+      `📂 <b>By Category:</b>\n` +
+      breakdownLines.join("\n");
   }
 
-  // Sort categories from highest spend to lowest
-  const sortedCategories = Object.entries(summary.byCategory).sort((a, b) => b[1] - a[1]);
-
-  const breakdownLines = sortedCategories.map(([cat, amt]) => {
-    const pct = summary.total > 0 ? Math.round((amt / summary.total) * 100) : 0;
-    return `• <b>${escapeHtml(cat)}:</b> ${amt.toLocaleString("en-US")} (${pct}%)`;
-  });
-
-  const reply =
-    `📊 <b>Monthly Summary (${targetMonth})</b>\n\n` +
-    `💰 <b>Total Spent:</b> ${summary.total.toLocaleString("en-US")}\n` +
-    `🧾 <b>Transactions:</b> ${summary.count}\n\n` +
-    `📂 <b>By Category:</b>\n` +
-    breakdownLines.join("\n");
-
-  sendReply(chatId, reply, config.BOT_TOKEN);
+  if (editMessageId) {
+    editMessageText(chatId, editMessageId, reply, config.BOT_TOKEN, keyboard);
+  } else {
+    sendReply(chatId, reply, config.BOT_TOKEN, keyboard);
+  }
 }
 
 /**
@@ -361,10 +386,17 @@ function handleReportCommand(message, config) {
   const isAllTime = tokens.includes("all");
   const monthToken = tokens.find((t) => /^\d{4}-\d{2}$/.test(t));
 
-  const targetMonth = isAllTime
-    ? "ALL"
-    : monthToken || Utilities.formatDate(new Date(), tz, "yyyy-MM");
+  const targetMonth = isAllTime ? "ALL" : monthToken || getCurrentMonth(tz);
 
+  sendReportResponse(chatId, userId, firstName, targetMonth, forcePdf, config);
+}
+
+/**
+ * Sends either an itemized report in chat (with inline action buttons) or a PDF document.
+ */
+function sendReportResponse(chatId, userId, firstName, targetMonth, forcePdf, config) {
+  const tz = Session.getScriptTimeZone();
+  const isAllTime = targetMonth === "ALL";
   const report = getUserExpenseItems(config.SPREADSHEET_ID, userId, targetMonth, tz);
   const periodLabel = isAllTime ? "All Time" : targetMonth;
 
@@ -377,7 +409,7 @@ function handleReportCommand(message, config) {
     return;
   }
 
-  // Send PDF if items exceed threshold OR user explicitly typed "/report pdf"
+  // Send PDF if items exceed threshold OR user explicitly requested PDF
   if (forcePdf || report.items.length > REPORT_CHAT_LIMIT) {
     const fileSlug = isAllTime ? "All_Time" : targetMonth;
     const pdfBlob = buildReportPdfBlob(report, periodLabel, firstName, `PocketLedger_${fileSlug}.pdf`);
@@ -402,9 +434,9 @@ function handleReportCommand(message, config) {
     `📋 <b>Detailed Report (${periodLabel})</b>\n` +
     `💰 <b>Total:</b> ${report.total.toLocaleString("en-US")} (${report.items.length} items)\n\n` +
     lines.join("\n\n") +
-    `\n\n💡 <i>Tip: Send <code>/report pdf</code> for a downloadable PDF copy.</i>`;
+    `\n\n💡 <i>Tip: Tap below for a PDF copy or summary view.</i>`;
 
-  sendReply(chatId, reply, config.BOT_TOKEN);
+  sendReply(chatId, reply, config.BOT_TOKEN, buildReportKeyboard(targetMonth, isAllTime));
 }
 
 /**
@@ -580,14 +612,51 @@ function handleCallbackQuery(callbackQuery, config) {
   }
 
   const userId = String(callbackQuery.from.id);
+  const firstName = (callbackQuery.from && callbackQuery.from.first_name) || "User";
   const chatId = callbackQuery.message.chat.id;
   const messageId = callbackQuery.message.message_id;
+  const data = callbackQuery.data || "";
 
-  // Payload must be "cat:<entryId>:<category>" with a category from CATEGORIES,
-  // so tampered callback data can never write arbitrary text to Column E.
+  // Summary month navigation: "sum:<YYYY-MM>"
+  if (data.startsWith("sum:")) {
+    const month = data.slice(4);
+    if (!/^\d{4}-\d{2}$/.test(month)) {
+      answerCallbackQuery(callbackQuery.id, "Invalid action.", config.BOT_TOKEN);
+      return;
+    }
+    answerCallbackQuery(callbackQuery.id, `Loading ${month}...`, config.BOT_TOKEN);
+    sendSummaryResponse(chatId, userId, month, config, messageId);
+    return;
+  }
+
+  // Inline report items: "rep:<YYYY-MM>"
+  if (data.startsWith("rep:")) {
+    const month = data.slice(4);
+    if (!/^\d{4}-\d{2}$/.test(month)) {
+      answerCallbackQuery(callbackQuery.id, "Invalid action.", config.BOT_TOKEN);
+      return;
+    }
+    answerCallbackQuery(callbackQuery.id, "Loading report...", config.BOT_TOKEN);
+    sendReportResponse(chatId, userId, firstName, month, false, config);
+    return;
+  }
+
+  // Inline PDF export: "pdf:<YYYY-MM|ALL>"
+  if (data.startsWith("pdf:")) {
+    const target = data.slice(4);
+    if (target !== "ALL" && !/^\d{4}-\d{2}$/.test(target)) {
+      answerCallbackQuery(callbackQuery.id, "Invalid action.", config.BOT_TOKEN);
+      return;
+    }
+    answerCallbackQuery(callbackQuery.id, "⏳ Generating PDF...", config.BOT_TOKEN);
+    sendReportResponse(chatId, userId, firstName, target, true, config);
+    return;
+  }
+
+  // Category selection/override: "cat:<entryId>:<category>" with a category
+  // from CATEGORIES, so tampered callback data can never write arbitrary text to Column E.
   const validCategories = CATEGORIES.map(([, value]) => value);
-
-  const parts = (callbackQuery.data || "").split(":");
+  const parts = data.split(":");
   if (parts.length !== 3 || parts[0] !== "cat" || !validCategories.includes(parts[2])) {
     answerCallbackQuery(callbackQuery.id, "Invalid action.", config.BOT_TOKEN);
     return;
@@ -604,7 +673,7 @@ function handleCallbackQuery(callbackQuery, config) {
       (ent) => ent.type === "text_link"
     );
 
-    // Drop any AI category line and the tap prompt so overriding an AI
+    // Strip any AI category line and tap prompt so overriding an AI
     // auto-category never leaves stale or duplicate lines.
     const baseText = (callbackQuery.message.text || "")
       .replace(/\n*🤖\s*(?:Auto-Category|Receipt OCR Category):[^\n]*/g, "")
@@ -942,6 +1011,72 @@ function parseExpenseInput(rawText) {
   return { amount, description };
 }
 
+function getCurrentMonth(tz) {
+  return Utilities.formatDate(new Date(), tz, "yyyy-MM");
+}
+
+function shiftMonth(ym, delta) {
+  const [year, month] = ym.split("-").map(Number);
+  const d = new Date(Date.UTC(year, month - 1 + delta, 1));
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, "0");
+  return `${y}-${m}`;
+}
+
+function buildMainMenuKeyboard() {
+  return {
+    keyboard: [
+      [BTN_SUMMARY, BTN_REPORT],
+      [BTN_PDF, BTN_HELP]
+    ],
+    resize_keyboard: true,
+    is_persistent: true
+  };
+}
+
+function buildSummaryKeyboard(targetMonth, currentMonth) {
+  const prev = shiftMonth(targetMonth, -1);
+  const next = shiftMonth(targetMonth, 1);
+
+  const navRow = [{ text: `⬅️ ${prev}`, callback_data: `sum:${prev}` }];
+  if (targetMonth < currentMonth) {
+    navRow.push({ text: `${next} ➡️`, callback_data: `sum:${next}` });
+  }
+
+  return {
+    inline_keyboard: [
+      navRow,
+      [
+        { text: "📋 Items", callback_data: `rep:${targetMonth}` },
+        { text: "📄 PDF", callback_data: `pdf:${targetMonth}` }
+      ]
+    ]
+  };
+}
+
+function buildReportKeyboard(targetMonth, isAllTime) {
+  if (isAllTime) {
+    return {
+      inline_keyboard: [
+        [
+          { text: "📄 All-Time PDF", callback_data: "pdf:ALL" },
+          { text: "📊 This Month", callback_data: `sum:${getCurrentMonth(Session.getScriptTimeZone())}` }
+        ]
+      ]
+    };
+  }
+
+  return {
+    inline_keyboard: [
+      [
+        { text: "📄 Export PDF", callback_data: `pdf:${targetMonth}` },
+        { text: "📊 Summary", callback_data: `sum:${targetMonth}` }
+      ],
+      [{ text: "🗂 All-Time PDF", callback_data: "pdf:ALL" }]
+    ]
+  };
+}
+
 function buildCategoryKeyboard(entryId) {
   const buttons = CATEGORIES.map(([label, value]) => ({
     text: label,
@@ -966,11 +1101,15 @@ function sendReply(chatId, htmlText, token, replyMarkup) {
     payload.reply_markup = replyMarkup;
   }
 
-  UrlFetchApp.fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+  const res = UrlFetchApp.fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
     method: "post",
     contentType: "application/json",
+    muteHttpExceptions: true,
     payload: JSON.stringify(payload)
   });
+  if (res.getResponseCode() !== 200) {
+    console.warn(`sendMessage failed (${res.getResponseCode()}): ${res.getContentText()}`);
+  }
 }
 
 function sendDocument(chatId, fileBlob, captionHtml, token) {
@@ -985,29 +1124,47 @@ function sendDocument(chatId, fileBlob, captionHtml, token) {
   });
 }
 
-function editMessageText(chatId, messageId, htmlText, token) {
-  UrlFetchApp.fetch(`https://api.telegram.org/bot${token}/editMessageText`, {
+function editMessageText(chatId, messageId, htmlText, token, replyMarkup) {
+  const payload = {
+    chat_id: chatId,
+    message_id: messageId,
+    text: htmlText,
+    parse_mode: "HTML",
+    disable_web_page_preview: true
+  };
+  if (replyMarkup) {
+    payload.reply_markup = replyMarkup;
+  }
+
+  const res = UrlFetchApp.fetch(`https://api.telegram.org/bot${token}/editMessageText`, {
     method: "post",
     contentType: "application/json",
-    payload: JSON.stringify({
-      chat_id: chatId,
-      message_id: messageId,
-      text: htmlText,
-      parse_mode: "HTML",
-      disable_web_page_preview: true
-    })
+    muteHttpExceptions: true,
+    payload: JSON.stringify(payload)
   });
+  const code = res.getResponseCode();
+  if (code !== 200) {
+    const body = res.getContentText();
+    if (code === 400 && /message is not modified/i.test(body)) {
+      return;
+    }
+    console.warn(`editMessageText failed (${code}): ${body}`);
+  }
 }
 
 function answerCallbackQuery(callbackQueryId, text, token) {
-  UrlFetchApp.fetch(`https://api.telegram.org/bot${token}/answerCallbackQuery`, {
+  const res = UrlFetchApp.fetch(`https://api.telegram.org/bot${token}/answerCallbackQuery`, {
     method: "post",
     contentType: "application/json",
+    muteHttpExceptions: true,
     payload: JSON.stringify({
       callback_query_id: callbackQueryId,
       text: text
     })
   });
+  if (res.getResponseCode() !== 200) {
+    console.warn(`answerCallbackQuery failed (${res.getResponseCode()}): ${res.getContentText()}`);
+  }
 }
 
 function escapeHtml(str) {
