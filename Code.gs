@@ -22,6 +22,9 @@ const BTN_SUMMARY = "📊 Summary";
 const BTN_REPORT = "📋 Report";
 const BTN_PDF = "📄 Export PDF";
 const BTN_HELP = "❓ Help";
+// Valid YYYY-MM (month 01-12) used by commands, callbacks and keyboard nav.
+const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+const MAX_NOTE_CHARS = 500;
 
 function getConfig() {
   const props = PropertiesService.getScriptProperties();
@@ -32,7 +35,8 @@ function getConfig() {
     WEB_APP_URL: props.getProperty("WEB_APP_URL"),
     ADMIN_ID: (props.getProperty("ADMIN_ID") || "").trim(),
     ADMIN_USER_IDS: (props.getProperty("ADMIN_USER_IDS") || "").trim(),
-    GEMINI_API_KEY: (props.getProperty("GEMINI_API_KEY") || "").trim()
+    GEMINI_API_KEY: (props.getProperty("GEMINI_API_KEY") || "").trim(),
+    WEBHOOK_SECRET: (props.getProperty("WEBHOOK_SECRET") || "").trim()
   };
 }
 
@@ -59,14 +63,28 @@ function doPost(e) {
       return ContentService.createTextOutput("OK");
     }
 
+    const config = getConfig();
+
+    // Webhook authenticity: when WEBHOOK_SECRET is configured, only accept
+    // POSTs whose URL carries the same ?s=<secret> token (the Worker relay
+    // appends it). Without this, anyone holding the /exec or Worker URL could
+    // forge an update with another user's from.id and read/delete their rows.
+    // Apps Script cannot read request headers, so the query string is the only
+    // place a Telegram secret_token could be carried.
+    if (config.WEBHOOK_SECRET) {
+      const provided = (e.parameter && e.parameter.s) || "";
+      if (provided !== config.WEBHOOK_SECRET) {
+        console.warn("Rejected webhook POST with missing or invalid secret token.");
+        return ContentService.createTextOutput("FORBIDDEN");
+      }
+    }
+
     const update = JSON.parse(e.postData.contents);
 
     // Idempotency guard: ignore duplicate webhook retries of the same update_id
     if (!update.update_id || isDuplicateUpdate(update.update_id)) {
       return ContentService.createTextOutput("OK");
     }
-
-    const config = getConfig();
 
     if (update.callback_query) {
       handleCallbackQuery(update.callback_query, config);
@@ -110,7 +128,7 @@ function handleMessage(message, config) {
   }
 
   // 1. Personalized Welcome Onboarding (/start)
-  if (text === "/start") {
+  if (/^\/start(@\w+)?(\s|$)/i.test(text)) {
     const welcome =
       `👋 <b>Welcome to Pocket Ledger, ${firstName}!</b>\n\n` +
       `• <b>Log text:</b> <code>12000 lunch with team</code> (or natural sentences like <code>paid 18,500 won for a taxi home</code>)\n` +
@@ -123,7 +141,7 @@ function handleMessage(message, config) {
   }
 
   // 2. Quick Reference Guide (/help or Help button)
-  if (text === "/help" || text === BTN_HELP) {
+  if (/^\/help(@\w+)?(\s|$)/i.test(text) || text === BTN_HELP) {
     const helpText =
       `❓ <b>Pocket Ledger — Quick Guide</b>\n\n` +
       `<b>Log expenses</b>\n` +
@@ -223,6 +241,8 @@ function handleTextExpense(message, config) {
   }
 
   const entryId = Utilities.getUuid().slice(0, 8).toUpperCase();
+  // Keep notes bounded so the HTML reply always fits Telegram's 4096 limit.
+  parsed.description = String(parsed.description || "").trim().slice(0, MAX_NOTE_CHARS) || "General expense";
   appendExpenseRow(config.SPREADSHEET_ID, {
     entryId: entryId,
     userId: userId,
@@ -329,7 +349,7 @@ function handleSummaryCommand(message, config) {
   const tz = Session.getScriptTimeZone();
 
   const arg = (message.text || "").replace(/^\/summary(@\w+)?/i, "").trim();
-  const targetMonth = /^\d{4}-\d{2}$/.test(arg) ? arg : getCurrentMonth(tz);
+  const targetMonth = MONTH_RE.test(arg) ? arg : getCurrentMonth(tz);
 
   sendSummaryResponse(chatId, userId, targetMonth, config, null);
 }
@@ -386,7 +406,7 @@ function handleReportCommand(message, config) {
 
   const forcePdf = tokens.includes("pdf");
   const isAllTime = tokens.includes("all");
-  const monthToken = tokens.find((t) => /^\d{4}-\d{2}$/.test(t));
+  const monthToken = tokens.find((t) => MONTH_RE.test(t));
 
   const targetMonth = isAllTime ? "ALL" : monthToken || getCurrentMonth(tz);
 
@@ -622,7 +642,7 @@ function handleCallbackQuery(callbackQuery, config) {
   // Summary month navigation: "sum:<YYYY-MM>"
   if (data.startsWith("sum:")) {
     const month = data.slice(4);
-    if (!/^\d{4}-\d{2}$/.test(month)) {
+    if (!MONTH_RE.test(month)) {
       answerCallbackQuery(callbackQuery.id, "Invalid action.", config.BOT_TOKEN);
       return;
     }
@@ -634,7 +654,7 @@ function handleCallbackQuery(callbackQuery, config) {
   // Inline report items: "rep:<YYYY-MM>"
   if (data.startsWith("rep:")) {
     const month = data.slice(4);
-    if (!/^\d{4}-\d{2}$/.test(month)) {
+    if (!MONTH_RE.test(month)) {
       answerCallbackQuery(callbackQuery.id, "Invalid action.", config.BOT_TOKEN);
       return;
     }
@@ -646,7 +666,7 @@ function handleCallbackQuery(callbackQuery, config) {
   // Inline PDF export: "pdf:<YYYY-MM|ALL>"
   if (data.startsWith("pdf:")) {
     const target = data.slice(4);
-    if (target !== "ALL" && !/^\d{4}-\d{2}$/.test(target)) {
+    if (target !== "ALL" && !MONTH_RE.test(target)) {
       answerCallbackQuery(callbackQuery.id, "Invalid action.", config.BOT_TOKEN);
       return;
     }
@@ -759,16 +779,23 @@ function appendExpenseRow(spreadsheetId, entry) {
   const sheet = SpreadsheetApp.openById(spreadsheetId).getSheetByName(SHEET_NAME);
   const tz = Session.getScriptTimeZone();
   const timestamp = Utilities.formatDate(new Date(), tz, "yyyy-MM-dd HH:mm:ss");
+  const rowNumber = sheet.getLastRow() + 1;
 
-  sheet.appendRow([
+  sheet.getRange(rowNumber, 1, 1, 5).setValues([[
     entry.entryId,
     entry.userId,
     timestamp,
     entry.amount,
-    entry.category,
-    entry.description,
-    entry.receiptUrl
-  ]);
+    entry.category
+  ]]);
+
+  // Write the note cell as plain text (format "@" before the value) so user
+  // text like "=IMPORTXML(...)" can never be stored/executed as a formula.
+  const noteCell = sheet.getRange(rowNumber, 6);
+  noteCell.setNumberFormat("@");
+  noteCell.setValue(String(entry.description == null ? "" : entry.description));
+
+  sheet.getRange(rowNumber, 7).setValue(entry.receiptUrl);
 }
 
 function updateRowCategory(spreadsheetId, entryId, userId, newCategory) {
@@ -1091,25 +1118,21 @@ function getOrCreateUserFolder(rootFolderId, userId) {
 // ============================================================================
 
 function parseExpenseInput(rawText) {
-  // Currency multipliers that may attach to the digits ("18.5k", "2만원", "18,500원")
-  const ATTACHED_MULTIPLIER = /^[kKmM만천원₩$€£¥]/;
   // Standalone currency words/codes that may follow the digits ("18,500 won taxi")
   const CURRENCY_TOKEN = /^(?:won|krw|usd|eur|uzs|sum|so['’]?m|rmb|cny|jpy|yen|원|천|만|₩|\$|€|£|¥)$/i;
 
-  // <amount> <note>: the regex fast path; anything with currency shorthand is
-  // rejected here so Gemini can normalize it instead of storing e.g. "won taxi".
+  // <amount> <note>: the regex fast path. Glued shorthand ("18.5k", "2만원")
+  // never matches here (no whitespace after the digits) and falls through to
+  // Gemini for normalization, as do notes led by a currency word/token.
   const match = String(rawText).trim().match(/^([\d,]+(?:\.\d{1,2})?)(\s+|$)(.*)$/);
   if (!match) return null;
 
   const amountToken = match[1];
   const rest = match[3] || "";
 
-  // "18.5k", "2만원", "5천원", "18,500원": multiplier glued to the digits
-  if (match[2] === "" && ATTACHED_MULTIPLIER.test(rest)) return null;
-
   // "18,500 won taxi": the first word after the number is a currency word
   const firstWord = (rest.split(/\s+/)[0] || "");
-  if (ATTACHED_MULTIPLIER.test(firstWord) || CURRENCY_TOKEN.test(firstWord)) return null;
+  if (CURRENCY_TOKEN.test(firstWord)) return null;
 
   const amount = parseFloat(amountToken.replace(/,/g, ""));
   if (isNaN(amount) || amount <= 0) return null;
@@ -1333,6 +1356,10 @@ function authorizeServices() {
 
 function registerWebhook() {
   const config = getConfig();
-  const url = `https://api.telegram.org/bot${config.BOT_TOKEN}/setWebhook?url=${encodeURIComponent(config.WEB_APP_URL)}&drop_pending_updates=true`;
+  let webhookUrl = String(config.WEB_APP_URL || "");
+  if (config.WEBHOOK_SECRET) {
+    webhookUrl += (webhookUrl.indexOf("?") === -1 ? "?" : "&") + "s=" + encodeURIComponent(config.WEBHOOK_SECRET);
+  }
+  const url = `https://api.telegram.org/bot${config.BOT_TOKEN}/setWebhook?url=${encodeURIComponent(webhookUrl)}&drop_pending_updates=true`;
   console.log(UrlFetchApp.fetch(url).getContentText());
 }

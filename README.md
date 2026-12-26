@@ -142,6 +142,7 @@ A zero-cost, serverless Telegram expense and receipt logger built on **Google Ap
    | `GEMINI_API_KEY` | Optional | Enables v1.1 natural-language parsing & zero-caption receipt OCR (falls back to regex-only when unset) |
    | `ADMIN_ID` | Optional | Single Telegram user ID for `/stats` and `/broadcast` |
    | `ADMIN_USER_IDS` | Optional | Comma-separated allow-list of admin Telegram user IDs (merged with `ADMIN_ID`) |
+   | `WEBHOOK_SECRET` | Recommended | Shared secret for webhook authentication. When set, `doPost` rejects any POST whose URL lacks `?s=<secret>` — set the same value as a Worker variable/secret so the relay appends it |
 
    > **Tip & Privacy Note:** Create `GEMINI_API_KEY` in a **separate Google AI Studio Free Tier project** so usage stays isolated from other projects' quotas. Receipt images are sent to Gemini when OCR runs — avoid uploading photos of bank cards, IDs, or other sensitive documents.
 
@@ -151,8 +152,9 @@ A zero-cost, serverless Telegram expense and receipt logger built on **Google Ap
 4. **Deploy the Cloudflare Worker relay**
    - Paste `worker.js` into a Cloudflare Worker and replace the `GAS_WEB_APP_URL` placeholder with your Apps Script `/exec` URL.
    - Set `WEB_APP_URL` in Script Properties to your deployed Worker URL.
+   - Set a random `WEBHOOK_SECRET` on the Worker (Settings → Variables) **and** the same value in Script Properties, then redeploy the Worker. Forged POSTs without the secret are then rejected.
 5. **Register the Telegram webhook**
-   - Run `registerWebhook()` once from the Apps Script editor to bind Telegram to `WEB_APP_URL` (`drop_pending_updates=true`).
+   - Run `registerWebhook()` once from the Apps Script editor to bind Telegram to `WEB_APP_URL` (`drop_pending_updates=true`); it appends `?s=<WEBHOOK_SECRET>` automatically when the secret is configured.
 
 ---
 
